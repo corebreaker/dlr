@@ -80,7 +80,8 @@ pub fn entries(dir: &Path) -> Vec<String> {
 pub struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    /// Shared: each request gets a copy of the reply, not of the body.
+    body: Arc<[u8]>,
     etag: Option<String>,
     ranges: bool,
     /// Sends only this many bytes of the body, then closes: a connection cut mid-transfer.
@@ -93,6 +94,7 @@ pub struct Reply {
 
 impl Reply {
     pub fn ok(body: impl Into<Vec<u8>>) -> Self {
+        let body: Vec<u8> = body.into();
         Self {
             status: 200,
             headers: Vec::new(),

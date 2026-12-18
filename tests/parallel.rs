@@ -330,6 +330,38 @@ fn two_downloads_never_write_the_same_file() {
     );
 }
 
+/// Throughput over one and four connections, on loopback: first unlimited, where dlr and the disk
+/// set the pace, then with each connection held to about 13 MB/s, as some servers do.
+#[test]
+#[ignore = "benchmark: cargo test --release --test parallel throughput -- --ignored --nocapture"]
+fn throughput() {
+    let body = data(128 * MIB, 15);
+    let capped = &body[..32 * MIB];
+    let server = TestServer::start(&[
+        ("/free.bin", resumable(&body, "\"v1\"")),
+        (
+            "/capped.bin",
+            resumable(capped, "\"v1\"").throttle(64 * 1024, Duration::from_millis(5)),
+        ),
+    ]);
+    for (path, size) in [("/free.bin", body.len()), ("/capped.bin", capped.len())] {
+        for connections in ["1", "4", "1", "4"] {
+            let tmp = TempDir::new().unwrap();
+            let started = Instant::now();
+            let out = dlr(tmp.path(), &["-q", "-n", connections, &server.url(path)]);
+            let seconds = started.elapsed().as_secs_f64();
+            assert!(out.status.success(), "{}", stderr(&out));
+            let name = &path[1..];
+            assert_eq!(
+                fs::metadata(tmp.path().join(name)).unwrap().len(),
+                size as u64
+            );
+            let rate = size as f64 / seconds / 1e6;
+            eprintln!("{path} -n {connections}: {rate:.0} MB/s in {seconds:.2} s");
+        }
+    }
+}
+
 #[test]
 fn ctrl_c_keeps_a_download_that_can_resume() {
     let body = data(8 * MIB, 12);
