@@ -1,0 +1,27 @@
+[package]
+name = "dlr"
+version = "0.1.0"
+edition = "2024"
+description = "A command-line downloader, simpler than curl, written in 100% Rust"
+license = "MIT"
+readme = "README.md"
+keywords = ["download", "downloader", "http", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+indicatif = "0.18"
+percent-encoding = "2.3"
+# Pure Rust crypto provider for rustls. Pre-release: pinned exactly, upgraded on purpose.
+rustls-rustcrypto = "=0.1.0-pre.0"
+# `~3.6`: ureq's provider-less rustls API may change in a minor version (see CLAUDE.md).
+# No `gzip` or `brotli` feature: ureq would decode any `Content-Encoding` sent by the server,
+# so the saved file would differ from the resource and byte ranges would no longer match.
+ureq = { version = "~3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
+
+[dev-dependencies]
+tempfile = "3"
