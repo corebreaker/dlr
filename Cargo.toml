@@ -2,6 +2,8 @@
 name = "dlr"
 version = "0.1.0"
 edition = "2024"
+# `File::try_lock`, which keeps two downloads from writing the same `.part` file.
+rust-version = "1.89"
 description = "A command-line downloader, simpler than curl, written in 100% Rust"
 license = "MIT"
 readme = "README.md"
@@ -11,6 +13,8 @@ categories = ["command-line-utilities", "network-programming"]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
+# Ctrl+C; `termination` also handles SIGTERM and SIGHUP on Unix.
+ctrlc = { version = "3.5", features = ["termination"] }
 httpdate = "1.0"
 indicatif = "0.18"
 percent-encoding = "2.3"
@@ -29,3 +33,7 @@ ureq = { version = "~3.6", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+# To press Ctrl+Break for a dlr process in tests.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

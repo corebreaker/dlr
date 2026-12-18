@@ -1,12 +1,17 @@
 //! Download of one URL, into a file or onto stdout.
 //!
 //! A download is a series of attempts. Transient failures (network errors, timeouts, HTTP 408,
-//! 429 and 5xx) are retried after a growing delay. When the server gives a validator, a strong
-//! ETag or a modification date, an interrupted transfer resumes with a `Range` request guarded by
+//! 429 and 5xx) are retried after a growing delay; the count of retries starts over whenever the
+//! download gets further than ever. When the server gives a validator, a strong ETag or a
+//! modification date, an interrupted transfer resumes with a `Range` request guarded by
 //! `If-Range`: within a run, or in a later run thanks to the control file kept next to the
-//! `.part` file.
+//! `.part` file. With `--connections`, a large file is fetched over several connections at once
+//! (see [`segments`]).
 
+mod part;
+mod ranges;
 mod resume;
+mod segments;
 mod sink;
 
 use std::io::{self, Read};
@@ -16,15 +21,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::HumanBytes;
-use ureq::http::header::{CONTENT_DISPOSITION, CONTENT_RANGE, IF_RANGE, RANGE};
+use ureq::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, IF_RANGE, RANGE};
 use ureq::http::{HeaderMap, Response, StatusCode, Uri};
 use ureq::{Agent, Body, ResponseExt};
 
-use self::resume::{ContentRange, Control, Validator};
+use self::ranges::RangeSet;
+use self::resume::{ContentRange, Progress, Resource, Validator};
+use self::segments::{Outcome, Segmented, Settings};
 use self::sink::Sink;
 use crate::checksum::Sha256Digest;
 use crate::cli::Cli;
-use crate::{filename, progress, retry, tls};
+use crate::progress::{self, Display};
+use crate::{filename, interrupt, retry, tls};
 
 /// Size of the copy buffer: large enough for fast links, small enough to stay cheap.
 const BUFFER_SIZE: usize = 128 * 1024;
@@ -42,11 +50,12 @@ pub struct Options {
     sha256: Option<Sha256Digest>,
     retries: u32,
     retry_delay: Duration,
-    quiet: bool,
+    connections: u32,
+    display: Display,
 }
 
-impl From<&Cli> for Options {
-    fn from(cli: &Cli) -> Self {
+impl Options {
+    pub fn new(cli: &Cli, display: Display) -> Self {
         Self {
             output: cli.output.clone(),
             dir: cli.dir.clone(),
@@ -55,7 +64,8 @@ impl From<&Cli> for Options {
             sha256: cli.sha256,
             retries: cli.retries,
             retry_delay: cli.retry_delay,
-            quiet: cli.quiet,
+            connections: cli.connections,
+            display,
         }
     }
 }
@@ -66,14 +76,26 @@ pub fn download(agent: &Agent, url: &str, options: &Options) -> Result<()> {
     let mut transfer = Transfer::new(parse_url(url)?, options);
     let mut retries = 0;
     let mut immediate = 0;
+    // The most bytes held so far: getting further starts the count of retries over.
+    let mut furthest = 0;
     loop {
+        if interrupt::requested() {
+            interrupt::wait();
+        }
         match transfer.attempt(agent) {
             Ok(Step::Done) => return Ok(()),
             Ok(Step::Again) if immediate < MAX_IMMEDIATE => immediate += 1,
             Ok(Step::Again) => {
                 return Err(transfer.abandon(anyhow!("the server keeps changing its answers")));
             }
-            Err(Failure::Transient { error, wait }) if retries < options.retries => {
+            Err(Failure::Transient { error, wait }) => {
+                if transfer.held() > furthest {
+                    furthest = transfer.held();
+                    retries = 0;
+                }
+                if retries >= options.retries {
+                    return Err(transfer.abandon(error));
+                }
                 let delay = retry::delay(options.retry_delay, retries, wait);
                 retries += 1;
                 immediate = 0;
@@ -84,9 +106,7 @@ pub fn download(agent: &Agent, url: &str, options: &Options) -> Result<()> {
                 ));
                 thread::sleep(delay);
             }
-            Err(Failure::Transient { error, .. } | Failure::Permanent(error)) => {
-                return Err(transfer.abandon(error));
-            }
+            Err(Failure::Permanent(error)) => return Err(transfer.abandon(error)),
         }
     }
 }
@@ -98,13 +118,18 @@ enum Step {
     Again,
 }
 
-/// How the first successful answer opened the sink.
+/// How the first successful answer opened the output.
 enum Start {
     Fresh,
     /// A partial file from an earlier run matches: request the rest.
     Resume,
     /// A partial file from an earlier run is already complete.
     Complete,
+    /// Several connections, to `path`, of which `done` is already there.
+    Segmented {
+        path: PathBuf,
+        done: RangeSet,
+    },
 }
 
 /// Why an attempt failed.
@@ -165,22 +190,28 @@ struct Transfer<'a> {
     uri: Uri,
     options: &'a Options,
     started: Instant,
-    /// Where the bytes go, opened by the first successful answer.
+    /// The name of the download in notices: the URL, then the file name once known.
+    label: String,
+    /// Where the bytes go over one connection, opened by the first successful answer.
     sink: Option<Sink>,
-    /// Validator and size of the resource the sink receives.
+    /// Validator and size of the resource the output receives.
     validator: Option<Validator>,
     total: Option<u64>,
+    /// Whether several connections may still be used: not after they failed to fit the server.
+    may_split: bool,
 }
 
 impl<'a> Transfer<'a> {
     fn new(uri: Uri, options: &'a Options) -> Self {
         Self {
+            label: uri.to_string(),
             uri,
             options,
             started: Instant::now(),
             sink: None,
             validator: None,
             total: None,
+            may_split: true,
         }
     }
 
@@ -221,6 +252,9 @@ impl<'a> Transfer<'a> {
                         Start::Fresh => 0,
                         Start::Resume => return Ok(Step::Again),
                         Start::Complete => return self.finish().map(|()| Step::Done),
+                        Start::Segmented { path, done } => {
+                            return self.segmented(agent, &path, done, response);
+                        }
                     }
                 }
             }
@@ -238,38 +272,121 @@ impl<'a> Transfer<'a> {
         (written > 0 && self.validator.is_some()).then_some(written)
     }
 
-    /// Opens the sink on the first successful answer, resuming an earlier run when the partial
-    /// file it left still matches the resource.
+    /// Bytes held so far.
+    fn held(&self) -> u64 {
+        self.sink.as_ref().map_or(0, Sink::written)
+    }
+
+    /// Opens the output on the first successful answer, resuming an earlier run when the
+    /// partial file it left still matches the resource.
     fn start(&mut self, response: &Response<Body>) -> Result<Start, Failure> {
         self.validator = Validator::of(response.headers());
         self.total = response.body().content_length();
         let options = self.options;
         let hash = options.sha256.is_some();
+        let display = &options.display;
         let path = match destination(options, response) {
             Destination::Stdout => {
-                self.sink = Some(Sink::stdout(self.total, hash, options.quiet));
+                self.label = "stdout".to_owned();
+                self.sink = Some(Sink::stdout(self.total, hash, display));
                 return Ok(Start::Fresh);
             }
             Destination::File(path) => path,
         };
         prepare(&path, options.force).map_err(Failure::Permanent)?;
-        let control = self.control();
-        let resumable = options
+        self.label = label(&path);
+        let resource = self.resource();
+        let previous = options
             .resume
-            .then(|| resume::resumable_length(&path, &control))
+            .then(|| resume::previous(&path, &resource))
             .flatten();
-        let Some(length) = resumable else {
-            let sink = Sink::create(&path, &control, hash, options.quiet);
-            self.sink = Some(sink.map_err(Failure::Permanent)?);
-            return Ok(Start::Fresh);
+        let length = match previous {
+            Some(Progress::Segmented(done)) if self.may_split => {
+                return Ok(Start::Segmented { path, done });
+            }
+            Some(Progress::Sequential(length)) => length,
+            _ if self.split(response.headers()) => {
+                let done = RangeSet::default();
+                return Ok(Start::Segmented { path, done });
+            }
+            _ => {
+                let sink = Sink::create(&path, &resource, hash, display);
+                self.sink = Some(sink.map_err(Failure::Permanent)?);
+                return Ok(Start::Fresh);
+            }
         };
-        let sink = Sink::reopen(&path, length, self.total, hash, options.quiet);
+        let sink = Sink::reopen(&path, length, self.total, hash, display);
         self.sink = Some(sink.map_err(Failure::Permanent)?);
         if self.total == Some(length) {
             return Ok(Start::Complete);
         }
         self.notify(&format!("resuming after {}", HumanBytes(length)));
         Ok(Start::Resume)
+    }
+
+    /// Whether to fetch the file over several connections, as asked; tells why not when the
+    /// server is the reason.
+    fn split(&self, headers: &HeaderMap) -> bool {
+        if self.options.connections < 2 || !self.may_split {
+            return false;
+        }
+        if self.total.is_some_and(|size| size <= segments::MIN_SIZE) {
+            return false;
+        }
+        let obstacle = if !accepts_ranges(headers) {
+            "the server does not accept range requests"
+        } else if self.total.is_none() {
+            "the server does not tell the size of the file"
+        } else if self.validator.is_none() {
+            "the server sends neither ETag nor Last-Modified"
+        } else {
+            return true;
+        };
+        self.notify(&format!("{obstacle}: using one connection"));
+        false
+    }
+
+    /// Fetches the file over several connections; `response`, the answer to the first request,
+    /// serves the start of the file.
+    fn segmented(
+        &mut self,
+        agent: &Agent,
+        path: &Path,
+        done: RangeSet,
+        response: Response<Body>,
+    ) -> Result<Step, Failure> {
+        let options = self.options;
+        let resumed = done.covered();
+        let output = Segmented::open(path, self.resource(), done, &self.label, &options.display)
+            .map_err(Failure::Permanent)?;
+        if resumed > 0 && self.total != Some(resumed) {
+            let resumed = HumanBytes(resumed);
+            self.notify(&format!("resuming with {resumed} already downloaded"));
+        }
+        let settings = Settings {
+            agent,
+            uri: &self.uri,
+            connections: options.connections,
+            retries: options.retries,
+            retry_delay: options.retry_delay,
+            display: &options.display,
+            label: &self.label,
+        };
+        match output.run(&settings, response) {
+            Outcome::Done => output
+                .finish(options.sha256.as_ref(), self.started.elapsed())
+                .map(|()| Step::Done)
+                .map_err(Failure::Permanent),
+            Outcome::Restart(reason) => {
+                output.discard();
+                self.may_split = false;
+                self.notify(&format!(
+                    "{reason}: restarting from the beginning with one connection"
+                ));
+                Ok(Step::Again)
+            }
+            Outcome::Failed(error) => Err(Failure::Permanent(kept(error, output.abandon()))),
+        }
     }
 
     /// Whether the range of a 206 answer continues the resource exactly where the sink stopped.
@@ -321,7 +438,7 @@ impl<'a> Transfer<'a> {
     /// Empties the sink to receive the resource from its start; `reason` tells why, when bytes
     /// are lost.
     fn start_over(&mut self, reason: &str) -> Result<(), Failure> {
-        let control = self.control();
+        let resource = self.resource();
         let sink = self.sink_mut();
         let (written, stdout) = (sink.written(), sink.is_stdout());
         if written > 0 {
@@ -333,7 +450,7 @@ impl<'a> Transfer<'a> {
             self.notify(&format!("{reason}: restarting from the beginning"));
         }
         self.sink_mut()
-            .restart(&control)
+            .restart(&resource)
             .map_err(Failure::Permanent)
     }
 
@@ -375,27 +492,20 @@ impl<'a> Transfer<'a> {
 
     /// Gives up after `error`, keeping a partial file that a later run can resume.
     fn abandon(&mut self, error: anyhow::Error) -> anyhow::Error {
-        match self.sink.take().and_then(Sink::abandon) {
-            Some(part) => anyhow!(
-                "{error:#}; partial download kept in {}, run the same command again to resume",
-                part.display()
-            ),
-            None => error,
-        }
+        kept(error, self.sink.take().and_then(Sink::abandon))
     }
 
-    /// Prints a notice, above the progress bar once there is one, unless quiet.
+    /// Prints a notice above the progress bars, unless quiet.
     fn notify(&self, message: &str) {
-        match &self.sink {
-            Some(sink) => sink.notify(message),
-            None if !self.options.quiet => eprintln!("dlr: {}: {message}", self.uri),
-            None => {}
-        }
+        let label = &self.label;
+        self.options
+            .display
+            .notice(&format!("dlr: {label}: {message}"));
     }
 
-    /// What the control file records about the resource being received.
-    fn control(&self) -> Control {
-        Control {
+    /// The resource being received, as the control file records it.
+    fn resource(&self) -> Resource {
+        Resource {
             url: self.uri.to_string(),
             validator: self.validator.clone(),
             size: self.total,
@@ -407,8 +517,37 @@ impl<'a> Transfer<'a> {
     }
 }
 
+/// `error`, telling where the partial download was kept, if it was.
+fn kept(error: anyhow::Error, part: Option<PathBuf>) -> anyhow::Error {
+    match part {
+        Some(part) => anyhow!(
+            "{error:#}; partial download kept in {}, run the same command again to resume",
+            part.display()
+        ),
+        None => error,
+    }
+}
+
 fn content_range(headers: &HeaderMap) -> Option<ContentRange> {
     ContentRange::parse(headers.get(CONTENT_RANGE)?.to_str().ok()?)
+}
+
+/// Whether the server announces that it accepts byte ranges.
+fn accepts_ranges(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(ACCEPT_RANGES)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|unit| unit.trim().eq_ignore_ascii_case("bytes"))
+}
+
+/// The name shown for a download to `path`.
+fn label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Parses `raw` as an http or https URL; `https://` is assumed when the scheme is missing.
@@ -489,6 +628,8 @@ fn prepare(path: &Path, force: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use ureq::http::HeaderValue;
+
     use super::*;
 
     #[test]
@@ -511,5 +652,18 @@ mod tests {
     fn describe_status() {
         assert_eq!(describe(StatusCode::NOT_FOUND), "404 Not Found");
         assert_eq!(describe(StatusCode::from_u16(599).unwrap()), "599");
+    }
+
+    #[test]
+    fn accept_ranges_lists_units() {
+        let headers = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        assert!(accepts_ranges(&headers("bytes")));
+        assert!(accepts_ranges(&headers("pages, Bytes")));
+        assert!(!accepts_ranges(&headers("none")));
+        assert!(!accepts_ranges(&HeaderMap::new()));
     }
 }

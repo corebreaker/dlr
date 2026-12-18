@@ -1,24 +1,29 @@
 //! Command-line options.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, value_parser};
 
 use crate::checksum::Sha256Digest;
+use crate::input;
 
 /// Download files over HTTP(S), simply.
 ///
 /// Files are saved in the current directory, under the name sent by the server or taken from the
 /// URL. Redirects are followed, transient failures are retried, interrupted downloads resume where
-/// they stopped, and HTTP errors make dlr fail.
+/// they stopped, and HTTP errors make dlr fail. With several URLs, a few files download at once.
 #[derive(Debug, Parser)]
 #[command(name = "dlr", version)]
 pub struct Cli {
     /// URLs to download; `https://` is assumed when the scheme is missing
-    #[arg(required = true, value_name = "URL")]
+    #[arg(value_name = "URL", required_unless_present = "input_file")]
     pub urls: Vec<String>,
+
+    /// Also download the URLs listed in FILE, one per line; `-` reads them from stdin
+    #[arg(short, long, value_name = "FILE")]
+    pub input_file: Option<PathBuf>,
 
     /// Save to FILE instead of the automatic name; `-` writes to stdout (single URL only)
     #[arg(short, long, value_name = "FILE")]
@@ -27,6 +32,26 @@ pub struct Cli {
     /// Save into DIR, created if needed
     #[arg(short = 'P', long = "dir", value_name = "DIR")]
     pub dir: Option<PathBuf>,
+
+    /// Download up to N files at once
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        default_value_t = 4,
+        value_parser = value_parser!(u32).range(1..=32)
+    )]
+    pub jobs: u32,
+
+    /// Fetch each file over up to N connections, when the server accepts range requests
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "N",
+        default_value_t = 1,
+        value_parser = value_parser!(u32).range(1..=16)
+    )]
+    pub connections: u32,
 
     /// Overwrite existing files
     #[arg(long)]
@@ -62,17 +87,34 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Checks the constraints between options that the parser cannot express.
-    pub fn validate(&self) -> Result<(), clap::Error> {
-        if self.urls.len() > 1 {
+    /// The URLs to download: those of the command line, then those of `--input-file`.
+    pub fn all_urls(&self) -> anyhow::Result<Vec<String>> {
+        let mut urls = self.urls.clone();
+        if let Some(path) = &self.input_file {
+            urls.extend(input::read(path)?);
+        }
+        Ok(urls)
+    }
+
+    /// Checks the constraints that the parser cannot express, against all the URLs.
+    pub fn validate(&self, urls: &[String]) -> Result<(), clap::Error> {
+        let error = |kind, message: &str| Self::command().error(kind, message);
+        if urls.is_empty() {
+            return Err(error(ErrorKind::TooFewValues, "no URL to download"));
+        }
+        if urls.len() > 1 {
             let single_url = [
                 (self.output.is_some(), "--output"),
                 (self.sha256.is_some(), "--sha256"),
             ];
             if let Some((_, option)) = single_url.iter().find(|(used, _)| *used) {
                 let message = format!("{option} accepts a single URL");
-                return Err(Self::command().error(ErrorKind::ArgumentConflict, message));
+                return Err(error(ErrorKind::ArgumentConflict, &message));
             }
+        }
+        if self.connections > 1 && self.output.as_deref() == Some(Path::new("-")) {
+            let message = "--connections needs a file: several connections cannot write to stdout";
+            return Err(error(ErrorKind::ArgumentConflict, message));
         }
         Ok(())
     }
@@ -103,5 +145,10 @@ mod tests {
         assert!(seconds("-1").is_err());
         assert!(seconds("ten").is_err());
         assert!(seconds("NaN").is_err());
+    }
+
+    #[test]
+    fn options_are_consistent() {
+        Cli::command().debug_assert();
     }
 }
