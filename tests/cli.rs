@@ -1,35 +1,11 @@
-//! End-to-end tests: the dlr binary against the local test server.
+//! End-to-end tests of the basic behaviour: the dlr binary against the local test server.
 
 mod support;
 
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
 
-use support::{Reply, TestServer};
+use support::{Reply, TestServer, dlr, entries, stderr};
 use tempfile::TempDir;
-
-fn dlr(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dlr"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("run dlr")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-/// Sorted names of the entries of `dir`.
-fn entries(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
 
 #[test]
 fn saves_under_the_url_name() {
@@ -47,10 +23,8 @@ fn saves_under_the_url_name() {
 
 #[test]
 fn prefers_the_content_disposition_name() {
-    let reply = Reply::ok("pdf").header(
-        "Content-Disposition",
-        r#"attachment; filename="report.pdf""#,
-    );
+    let disposition = r#"attachment; filename="report.pdf""#;
+    let reply = Reply::ok("pdf").header("Content-Disposition", disposition);
     let server = TestServer::start(&[("/download", reply)]);
     let tmp = TempDir::new().unwrap();
     let url = server.url("/download");
@@ -63,10 +37,8 @@ fn prefers_the_content_disposition_name() {
 
 #[test]
 fn never_writes_outside_the_target_directory() {
-    let reply = Reply::ok("x").header(
-        "Content-Disposition",
-        r#"attachment; filename="../../escape.txt""#,
-    );
+    let disposition = r#"attachment; filename="../../escape.txt""#;
+    let reply = Reply::ok("x").header("Content-Disposition", disposition);
     let server = TestServer::start(&[("/download", reply)]);
     let tmp = TempDir::new().unwrap();
     let inside = tmp.path().join("inside");
@@ -110,18 +82,24 @@ fn fails_on_http_errors_without_leaving_files() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("404 Not Found"), "{}", stderr(&out));
     assert!(entries(tmp.path()).is_empty(), "{:?}", entries(tmp.path()));
+    assert_eq!(server.requests().len(), 1, "a 404 is not retried");
 }
 
 #[test]
 fn fails_on_cut_transfers_without_leaving_files() {
+    // Without a validator nothing could be resumed later: no partial file is kept.
     let reply = Reply::ok(vec![1u8; 100_000]).cut_after(10_000);
     let server = TestServer::start(&[("/big.iso", reply)]);
     let tmp = TempDir::new().unwrap();
     let url = server.url("/big.iso");
 
-    let out = dlr(tmp.path(), &[url.as_str()]);
+    let out = dlr(
+        tmp.path(),
+        &["--retries", "1", "--retry-delay", "0.01", url.as_str()],
+    );
 
     assert!(!out.status.success(), "a cut transfer must fail");
+    assert_eq!(server.requests().len(), 2, "one retry");
     assert!(entries(tmp.path()).is_empty(), "{:?}", entries(tmp.path()));
 }
 
@@ -195,14 +173,14 @@ fn downloads_every_url_and_counts_failures() {
 }
 
 #[test]
-fn rejects_output_with_several_urls() {
+fn rejects_single_url_options_with_several_urls() {
     let tmp = TempDir::new().unwrap();
+    let urls = ["http://127.0.0.1:9/a", "http://127.0.0.1:9/b"];
+    let digest = "0".repeat(64);
 
-    let out = dlr(
-        tmp.path(),
-        &["-o", "f", "http://127.0.0.1:9/a", "http://127.0.0.1:9/b"],
-    );
-
+    let out = dlr(tmp.path(), &["-o", "f", urls[0], urls[1]]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let out = dlr(tmp.path(), &["--sha256", &digest, urls[0], urls[1]]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 

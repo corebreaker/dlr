@@ -1,10 +1,12 @@
 //! dlr: a command-line downloader, simpler than curl, written in 100% Rust.
 
+mod checksum;
 mod cli;
 mod client;
 mod download;
 mod filename;
 mod progress;
+mod retry;
 mod tls;
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +18,7 @@ pub use cli::Cli;
 /// With several URLs, each failure is reported on stderr as it happens and the others are still
 /// attempted; the returned error then only counts the failures.
 pub fn run(cli: &Cli) -> Result<()> {
-    let agent = client::agent();
+    let agent = client::agent(cli.connect_timeout, cli.read_timeout);
     let options = download::Options::from(cli);
     if let [url] = cli.urls.as_slice() {
         return download::download(&agent, url, &options).with_context(|| url.clone());

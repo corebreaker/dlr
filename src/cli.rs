@@ -1,14 +1,18 @@
 //! Command-line options.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
+use crate::checksum::Sha256Digest;
+
 /// Download files over HTTP(S), simply.
 ///
 /// Files are saved in the current directory, under the name sent by the server or taken from the
-/// URL. Redirects are followed, and HTTP errors make dlr fail.
+/// URL. Redirects are followed, transient failures are retried, interrupted downloads resume where
+/// they stopped, and HTTP errors make dlr fail.
 #[derive(Debug, Parser)]
 #[command(name = "dlr", version)]
 pub struct Cli {
@@ -28,7 +32,31 @@ pub struct Cli {
     #[arg(long)]
     pub force: bool,
 
-    /// Show neither progress nor summary; errors are still reported
+    /// Start over instead of resuming an interrupted download
+    #[arg(long)]
+    pub no_resume: bool,
+
+    /// Check the download against this SHA-256 digest, in hexadecimal (single URL only)
+    #[arg(long, value_name = "HEX", value_parser = Sha256Digest::parse)]
+    pub sha256: Option<Sha256Digest>,
+
+    /// Retries after a transient failure: network error, timeout, HTTP 408, 429 or 5xx
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    pub retries: u32,
+
+    /// Wait before the first retry, doubled for each next one up to 60 s; `Retry-After` wins
+    #[arg(long, value_name = "SECONDS", default_value = "1", value_parser = seconds)]
+    pub retry_delay: Duration,
+
+    /// Give up connecting after this time; 0 waits forever
+    #[arg(long, value_name = "SECONDS", default_value = "30", value_parser = seconds)]
+    pub connect_timeout: Duration,
+
+    /// Give up when the server stays silent this long; 0 waits forever
+    #[arg(long, value_name = "SECONDS", default_value = "60", value_parser = seconds)]
+    pub read_timeout: Duration,
+
+    /// Show neither progress nor notices; errors are still reported
     #[arg(short, long)]
     pub quiet: bool,
 }
@@ -36,11 +64,44 @@ pub struct Cli {
 impl Cli {
     /// Checks the constraints between options that the parser cannot express.
     pub fn validate(&self) -> Result<(), clap::Error> {
-        if self.output.is_some() && self.urls.len() > 1 {
-            return Err(
-                Self::command().error(ErrorKind::ArgumentConflict, "--output accepts a single URL")
-            );
+        if self.urls.len() > 1 {
+            let single_url = [
+                (self.output.is_some(), "--output"),
+                (self.sha256.is_some(), "--sha256"),
+            ];
+            if let Some((_, option)) = single_url.iter().find(|(used, _)| *used) {
+                let message = format!("{option} accepts a single URL");
+                return Err(Self::command().error(ErrorKind::ArgumentConflict, message));
+            }
         }
         Ok(())
+    }
+}
+
+/// Parses a duration in seconds, possibly fractional: `30`, `0.5`.
+fn seconds(text: &str) -> Result<Duration, String> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{text}` is not a number of seconds"))?;
+    Duration::try_from_secs_f64(value).map_err(|_| format!("`{text}` is not a valid duration"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_accepts_whole_and_fractional_values() {
+        assert_eq!(seconds("30"), Ok(Duration::from_secs(30)));
+        assert_eq!(seconds("0.25"), Ok(Duration::from_millis(250)));
+        assert_eq!(seconds("0"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn seconds_rejects_negative_and_garbage() {
+        assert!(seconds("-1").is_err());
+        assert!(seconds("ten").is_err());
+        assert!(seconds("NaN").is_err());
     }
 }

@@ -66,3 +66,44 @@ fn rejects_invalid_servers() {
         "invalid servers accepted: {accepted:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the network"]
+fn explains_tls_failures() {
+    let cases = [
+        (
+            "https://expired.badssl.com/",
+            "TLS: the server's certificate expired on ",
+        ),
+        (
+            "https://wrong.host.badssl.com/",
+            "TLS: the server's certificate is not valid for wrong.host.badssl.com, only for ",
+        ),
+        (
+            "https://self-signed.badssl.com/",
+            "TLS: the server's certificate is not signed by a trusted authority",
+        ),
+        // Finding no TLS 1.0 cipher in common, the server aborts before the version matters.
+        (
+            "https://tls-v1-0.badssl.com:1010/",
+            "TLS: the server refused the TLS handshake",
+        ),
+        (
+            "https://rc4.badssl.com/",
+            "TLS: the server refused the TLS handshake",
+        ),
+    ];
+    let unexplained: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(url, expected)| {
+            let out = fetch(url);
+            let error = String::from_utf8_lossy(&out.stderr);
+            (!error.contains(expected)).then(|| format!("{url}: {}", error.trim()))
+        })
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "unexpected messages:\n{}",
+        unexplained.join("\n")
+    );
+}

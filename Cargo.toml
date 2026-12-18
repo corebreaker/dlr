@@ -11,10 +11,14 @@ categories = ["command-line-utilities", "network-programming"]
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
+httpdate = "1.0"
 indicatif = "0.18"
 percent-encoding = "2.3"
+# Only to read the TLS errors reported by ureq. Its default features would pull aws-lc-rs, in C.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 # Pure Rust crypto provider for rustls. Pre-release: pinned exactly, upgraded on purpose.
 rustls-rustcrypto = "=0.1.0-pre.0"
+sha2 = "0.11"
 # `~3.6`: ureq's provider-less rustls API may change in a minor version (see CLAUDE.md).
 # No `gzip` or `brotli` feature: ureq would decode any `Content-Encoding` sent by the server,
 # so the saved file would differ from the resource and byte ranges would no longer match.
