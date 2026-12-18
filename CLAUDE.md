@@ -16,3 +16,7 @@ Téléchargeur en ligne de commande, plus simple à utiliser que curl, écrit en
 - `ring` figure dans `Cargo.lock` sans être compilé : `rustls-webpki` le cite par une feature faible (`ring?/alloc`).
   Vérifier le graphe réellement compilé avec `cargo tree --target all -e normal,build,dev`, pas avec `Cargo.lock`.
   Le test `tests/pure_rust.rs` fait cette vérification et doit rester vert.
+
+## Tests
+
+- Les tests réseau (badssl.com, sites publics) sont ignorés par défaut : `cargo test --test network -- --ignored`.
