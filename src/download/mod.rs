@@ -7,6 +7,10 @@
 //! `If-Range`: within a run, or in a later run thanks to the control file kept next to the
 //! `.part` file. With `--connections`, a large file is fetched over several connections at once
 //! (see [`segments`]).
+//!
+//! A request that is not a download (see [`crate::request`]) goes through the same steps, without
+//! resuming: its answer goes to stdout unless `--output` or `--dir` says otherwise. A POST or a
+//! PATCH is only tried again when the server cannot have handled it.
 
 mod part;
 mod ranges;
@@ -21,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::HumanBytes;
-use ureq::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, IF_RANGE, RANGE};
+use ureq::http::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
+};
 use ureq::http::{HeaderMap, Response, StatusCode, Uri};
 use ureq::{Agent, Body, ResponseExt};
 
@@ -32,7 +38,8 @@ use self::sink::Sink;
 use crate::checksum::Sha256Digest;
 use crate::cli::Cli;
 use crate::progress::{self, Display};
-use crate::{filename, interrupt, retry, tls};
+use crate::request::Request;
+use crate::{filename, interrupt, redact, retry, tls};
 
 /// Size of the copy buffer: large enough for fast links, small enough to stay cheap.
 const BUFFER_SIZE: usize = 128 * 1024;
@@ -43,6 +50,7 @@ const MAX_IMMEDIATE: u32 = 3;
 
 /// What a download needs from the command line.
 pub struct Options {
+    request: Request,
     output: Option<PathBuf>,
     dir: Option<PathBuf>,
     force: bool,
@@ -55,12 +63,13 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(cli: &Cli, display: Display) -> Self {
+    pub fn new(cli: &Cli, request: Request, display: Display) -> Self {
         Self {
+            resume: !cli.no_resume && request.is_download(),
+            request,
             output: cli.output.clone(),
             dir: cli.dir.clone(),
             force: cli.force,
-            resume: !cli.no_resume,
             sha256: cli.sha256,
             retries: cli.retries,
             retry_delay: cli.retry_delay,
@@ -88,12 +97,20 @@ pub fn download(agent: &Agent, url: &str, options: &Options) -> Result<()> {
             Ok(Step::Again) => {
                 return Err(transfer.abandon(anyhow!("the server keeps changing its answers")));
             }
-            Err(Failure::Transient { error, wait }) => {
+            Err(Failure::Transient {
+                error,
+                wait,
+                handled,
+            }) => {
                 if transfer.held() > furthest {
                     furthest = transfer.held();
                     retries = 0;
                 }
                 if retries >= options.retries {
+                    return Err(transfer.abandon(error));
+                }
+                if let Some(reason) = unrepeatable(&options.request, handled) {
+                    let error = anyhow!("{error:#}; not retried: {reason}");
                     return Err(transfer.abandon(error));
                 }
                 let delay = retry::delay(options.retry_delay, retries, wait);
@@ -108,6 +125,19 @@ pub fn download(agent: &Agent, url: &str, options: &Options) -> Result<()> {
             }
             Err(Failure::Permanent(error)) => return Err(transfer.abandon(error)),
         }
+    }
+}
+
+/// Why `request` cannot be sent again after a transient failure, if it cannot: its body was read
+/// from stdin, or it is a POST or a PATCH that the server may have `handled`.
+fn unrepeatable(request: &Request, handled: bool) -> Option<String> {
+    if !request.can_resend() {
+        Some("the data read from stdin cannot be sent again".to_owned())
+    } else if handled && !request.is_idempotent() {
+        let method = request.method();
+        Some(format!("the server may have handled the {method} request"))
+    } else {
+        None
     }
 }
 
@@ -134,17 +164,24 @@ enum Start {
 
 /// Why an attempt failed.
 enum Failure {
-    /// May succeed if tried again, after `wait` when the server asked for one.
+    /// May succeed if tried again, after `wait` when the server asked for one. `handled` tells
+    /// whether the server may have handled the request.
     Transient {
         error: anyhow::Error,
         wait: Option<Duration>,
+        handled: bool,
     },
     Permanent(anyhow::Error),
 }
 
 impl Failure {
+    /// A failure after the server answered: it handled the request.
     fn transient(error: anyhow::Error) -> Self {
-        Self::Transient { error, wait: None }
+        Self::Transient {
+            error,
+            wait: None,
+            handled: true,
+        }
     }
 
     /// A request that got no answer.
@@ -153,7 +190,12 @@ impl Failure {
             return Self::Permanent(anyhow!("TLS: {}", tls::explain(tls)));
         }
         if retry::is_transient(&err) {
-            Self::transient(err.into())
+            let handled = !retry::is_unsent(&err);
+            Self::Transient {
+                error: err.into(),
+                wait: None,
+                handled,
+            }
         } else {
             Self::Permanent(err.into())
         }
@@ -173,12 +215,20 @@ impl Failure {
         }
     }
 
-    /// An answer with an error status.
-    fn status(status: StatusCode, headers: &HeaderMap) -> Self {
-        let error = anyhow!("server answered HTTP {}", describe(status));
+    /// An answer with an error status. Quotes the start of its body when it is text for programs,
+    /// such as the JSON error of an API.
+    fn status(response: &mut Response<Body>) -> Self {
+        let status = response.status();
+        let error = match excerpt(response) {
+            Some(text) => anyhow!("server answered HTTP {}: {text}", describe(status)),
+            None => anyhow!("server answered HTTP {}", describe(status)),
+        };
         if retry::is_transient_status(status) {
-            let wait = retry::retry_after(headers);
-            Self::Transient { error, wait }
+            Self::Transient {
+                error,
+                wait: retry::retry_after(response.headers()),
+                handled: !retry::is_unhandled_status(status),
+            }
         } else {
             Self::Permanent(error)
         }
@@ -204,7 +254,7 @@ struct Transfer<'a> {
 impl<'a> Transfer<'a> {
     fn new(uri: Uri, options: &'a Options) -> Self {
         Self {
-            label: uri.to_string(),
+            label: redact::uri(&uri),
             uri,
             options,
             started: Instant::now(),
@@ -217,13 +267,16 @@ impl<'a> Transfer<'a> {
 
     fn attempt(&mut self, agent: &Agent) -> Result<Step, Failure> {
         let resume_at = self.resume_point();
-        let mut request = agent.get(self.uri.clone());
+        let mut extra = Vec::new();
         if let (Some(at), Some(validator)) = (resume_at, &self.validator) {
-            request = request
-                .header(RANGE, format!("bytes={at}-"))
-                .header(IF_RANGE, validator.value());
+            extra.push((RANGE, format!("bytes={at}-")));
+            extra.push((IF_RANGE, validator.value().to_owned()));
         }
-        let mut response = request.call().map_err(Failure::request)?;
+        let options = self.options;
+        let mut response = options
+            .request
+            .send(agent, &self.uri, &extra, &options.display)
+            .map_err(Failure::request)?;
         let skip = match response.status() {
             StatusCode::PARTIAL_CONTENT => {
                 let Some(at) = resume_at else {
@@ -258,7 +311,7 @@ impl<'a> Transfer<'a> {
                     }
                 }
             }
-            status => return Err(Failure::status(status, response.headers())),
+            _ => return Err(Failure::status(&mut response)),
         };
         self.receive(&mut response.body_mut().as_reader(), skip)?;
         self.finish()?;
@@ -280,9 +333,11 @@ impl<'a> Transfer<'a> {
     /// Opens the output on the first successful answer, resuming an earlier run when the
     /// partial file it left still matches the resource.
     fn start(&mut self, response: &Response<Body>) -> Result<Start, Failure> {
-        self.validator = Validator::of(response.headers());
-        self.total = response.body().content_length();
         let options = self.options;
+        // Without a validator, the answer to a request is neither resumed nor recorded.
+        self.validator =
+            Validator::of(response.headers()).filter(|_| options.request.is_download());
+        self.total = response.body().content_length();
         let hash = options.sha256.is_some();
         let display = &options.display;
         let path = match destination(options, response) {
@@ -365,6 +420,7 @@ impl<'a> Transfer<'a> {
         }
         let settings = Settings {
             agent,
+            request: &options.request,
             uri: &self.uri,
             connections: options.connections,
             retries: options.retries,
@@ -503,10 +559,11 @@ impl<'a> Transfer<'a> {
             .notice(&format!("dlr: {label}: {message}"));
     }
 
-    /// The resource being received, as the control file records it.
+    /// The resource being received, as the control file records it: without the password the
+    /// URL may hold.
     fn resource(&self) -> Resource {
         Resource {
-            url: self.uri.to_string(),
+            url: redact::uri(&self.uri),
             validator: self.validator.clone(),
             size: self.total,
         }
@@ -569,11 +626,60 @@ fn parse_url(raw: &str) -> Result<Uri> {
 }
 
 /// `404 Not Found`, or only the code when it has no standard reason.
-fn describe(status: StatusCode) -> String {
+pub(crate) fn describe(status: StatusCode) -> String {
     match status.canonical_reason() {
         Some(reason) => format!("{} {reason}", status.as_u16()),
         None => status.as_u16().to_string(),
     }
+}
+
+/// Most characters of an error answer quoted in a message.
+const EXCERPT_CHARS: usize = 300;
+
+/// The start of the body of an error answer, on one line, when it is text meant for programs or
+/// people: plain text, JSON or XML, but not HTML, mostly markup.
+fn excerpt(response: &mut Response<Body>) -> Option<String> {
+    let content_type = response.headers().get(CONTENT_TYPE)?.to_str().ok()?;
+    if !is_text(content_type) {
+        return None;
+    }
+    // Enough bytes for the quote, even with multibyte characters and squeezed spaces.
+    let limit = 4 * EXCERPT_CHARS as u64;
+    let mut bytes = Vec::new();
+    let _ = response
+        .body_mut()
+        .as_reader()
+        .take(limit)
+        .read_to_end(&mut bytes);
+    let cut = bytes.len() as u64 == limit;
+    let text = String::from_utf8_lossy(&bytes);
+    // A character cut at the limit decodes as a replacement character.
+    let text: &str = if cut {
+        text.trim_end_matches('\u{FFFD}')
+    } else {
+        &text
+    };
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if let Some((end, _)) = line.char_indices().nth(EXCERPT_CHARS) {
+        line.truncate(end);
+        line.push_str("...");
+    } else if cut {
+        line.push_str("...");
+    }
+    Some(line)
+}
+
+/// Whether a `Content-Type` announces text worth quoting.
+fn is_text(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or_default();
+    let mime = mime.trim().to_ascii_lowercase();
+    (mime.starts_with("text/") && mime != "text/html")
+        || ["application/json", "application/xml"].contains(&mime.as_str())
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
 }
 
 /// Where the body of the answer goes.
@@ -582,13 +688,17 @@ enum Destination {
     File(PathBuf),
 }
 
-/// Chooses the destination: `--output`, else a name derived from the answer.
+/// Chooses the destination: `--output`, else a name derived from the answer. The answer to a
+/// request that is not a download goes to stdout, unless `--dir` asks for a file.
 ///
 /// `--dir` applies in both cases; an absolute `--output` ignores it.
 fn destination(options: &Options, response: &Response<Body>) -> Destination {
     let path = match &options.output {
         Some(path) if path.as_os_str() == "-" => return Destination::Stdout,
         Some(path) => path.clone(),
+        None if !options.request.is_download() && options.dir.is_none() => {
+            return Destination::Stdout;
+        }
         None => {
             // Some servers send raw UTF-8 in this header: decode it rather than reject it.
             let disposition = response
@@ -652,6 +762,26 @@ mod tests {
     fn describe_status() {
         assert_eq!(describe(StatusCode::NOT_FOUND), "404 Not Found");
         assert_eq!(describe(StatusCode::from_u16(599).unwrap()), "599");
+    }
+
+    #[test]
+    fn quotes_text_answers_but_not_html() {
+        for quoted in [
+            "text/plain",
+            "application/json; charset=utf-8",
+            "application/problem+json",
+            "Application/XML",
+            "application/soap+xml",
+        ] {
+            assert!(is_text(quoted), "{quoted}");
+        }
+        for skipped in [
+            "text/html; charset=utf-8",
+            "application/octet-stream",
+            "image/png",
+        ] {
+            assert!(!is_text(skipped), "{skipped}");
+        }
     }
 
     #[test]

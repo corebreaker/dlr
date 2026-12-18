@@ -4,13 +4,53 @@
 //! They need the network, so they are ignored by default:
 //! `cargo test --test network -- --ignored`.
 
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn fetch(url: &str) -> Output {
+    fetch_with(&[], url)
+}
+
+fn fetch_with(options: &[&str], url: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dlr"))
-        .args(["--quiet", "--output", "-", url])
+        .args(["--quiet", "--output", "-"])
+        .args(options)
+        .arg(url)
         .output()
         .expect("run dlr")
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn cacert_replaces_the_usual_authorities() {
+    let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ca.pem");
+    let out = fetch_with(
+        &["--cacert", ca.to_str().unwrap()],
+        "https://www.rust-lang.org/",
+    );
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains("not signed by a trusted authority"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn insecure_accepts_invalid_certificates() {
+    let refused: Vec<String> = [
+        "https://self-signed.badssl.com/",
+        "https://expired.badssl.com/",
+        "https://wrong.host.badssl.com/",
+    ]
+    .into_iter()
+    .filter_map(|url| {
+        let out = fetch_with(&["--insecure"], url);
+        let error = String::from_utf8_lossy(&out.stderr);
+        (!out.status.success()).then(|| format!("{url}: {}", error.trim()))
+    })
+    .collect();
+    assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
 }
 
 #[test]

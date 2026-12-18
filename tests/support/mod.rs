@@ -1,45 +1,59 @@
-//! Test helpers: runners for the dlr binary, and a minimal HTTP/1.1 server built on `std::net`
-//! only.
+//! Test helpers: runners for the dlr binary, and a minimal HTTP/1.1 server built on `std::net`,
+//! with rustls for its HTTPS variant.
 //!
 //! Each route of the server answers with a scripted sequence of [`Reply`] values, the last one
-//! repeating, and every request is recorded so that tests can check what dlr sent. The server
-//! also counts the answers it sends at once, and can refuse those above a limit.
+//! repeating, and every request is recorded, body included, so that tests can check what dlr
+//! sent. The server also counts the answers it sends at once, can refuse those above a limit, and
+//! acts as a proxy: it accepts a `CONNECT`, then serves the request sent through the tunnel.
 
 #![allow(dead_code)] // each test binary uses a different subset
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
 /// Runs dlr in `dir` with `args`.
 pub fn dlr(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dlr"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("run dlr")
+    command(dir, args).output().expect("run dlr")
+}
+
+/// The command that runs dlr in `dir` with `args`, for a test to adjust.
+pub fn command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dlr"));
+    command.current_dir(dir).args(args);
+    command
 }
 
 /// Runs dlr in `dir` with `args`, feeding `input` to its stdin.
-pub fn dlr_with_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_dlr"))
-        .current_dir(dir)
-        .args(args)
+pub fn dlr_with_stdin(dir: &Path, args: &[&str], input: impl AsRef<[u8]>) -> Output {
+    let mut child = command(dir, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run dlr");
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    stdin.write_all(input.as_bytes()).expect("write to dlr");
+    stdin.write_all(input.as_ref()).expect("write to dlr");
     drop(stdin);
     child.wait_with_output().expect("run dlr")
+}
+
+/// A file of `tests/data`.
+pub fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("data")
+        .join(name)
 }
 
 /// Starts dlr in `dir` with `args`, its stderr piped. On Windows, it gets a process group of its
@@ -118,6 +132,12 @@ impl Reply {
         Self::status(302).header("Location", location)
     }
 
+    /// The same reply, with another status.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
@@ -158,6 +178,8 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
+    /// Sent with a `Content-Length`, or in chunks.
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -166,6 +188,14 @@ impl Request {
             .iter()
             .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    /// How many times the header `name` was sent.
+    pub fn count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .count()
     }
 }
 
@@ -193,21 +223,28 @@ pub struct TestServer {
     routes: Arc<Routes>,
     requests: Arc<Mutex<Vec<Request>>>,
     load: Arc<Mutex<Load>>,
+    https: bool,
 }
 
 impl TestServer {
     /// Starts a server where each path always gets the same reply; others get a 404.
     pub fn start(routes: &[(&str, Reply)]) -> Self {
-        let scripted: Vec<(&str, Vec<Reply>)> = routes
-            .iter()
-            .map(|(path, reply)| (*path, vec![reply.clone()]))
-            .collect();
-        Self::scripted(&scripted)
+        Self::scripted(&always(routes))
     }
 
     /// Starts a server where each path answers with its replies in turn, the last one repeating.
     /// The server lives until the end of the test process.
     pub fn scripted(routes: &[(&str, Vec<Reply>)]) -> Self {
+        Self::spawn(routes, None)
+    }
+
+    /// Starts an HTTPS server, where each path always gets the same reply. Its certificate, for
+    /// 127.0.0.1, is signed by the authority of `tests/data/ca.pem`.
+    pub fn start_https(routes: &[(&str, Reply)]) -> Self {
+        Self::spawn(&always(routes), Some(tls_config()))
+    }
+
+    fn spawn(routes: &[(&str, Vec<Reply>)], tls: Option<Arc<ServerConfig>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the test server");
         let addr = listener.local_addr().expect("test server address");
         let server = Self {
@@ -215,6 +252,7 @@ impl TestServer {
             routes: Arc::default(),
             requests: Arc::default(),
             load: Arc::default(),
+            https: tls.is_some(),
         };
         for (path, replies) in routes {
             server.replace(path, replies.clone());
@@ -231,8 +269,12 @@ impl TestServer {
                     Arc::clone(&requests),
                     Arc::clone(&load),
                 );
+                let tls = tls.clone();
                 thread::spawn(move || {
-                    let _ = serve(stream, &routes, &requests, &load);
+                    let _ = match tls {
+                        None => serve(stream, &routes, &requests, &load),
+                        Some(config) => serve_tls(stream, config, &routes, &requests, &load),
+                    };
                 });
             }
         });
@@ -240,7 +282,13 @@ impl TestServer {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{}{path}", self.addr)
+    }
+
+    /// `host:port`, for a proxy URL.
+    pub fn address(&self) -> String {
+        self.addr.to_string()
     }
 
     pub fn requests(&self) -> Vec<Request> {
@@ -270,13 +318,62 @@ impl TestServer {
     }
 }
 
-fn serve(
+fn always<'a>(routes: &[(&'a str, Reply)]) -> Vec<(&'a str, Vec<Reply>)> {
+    routes
+        .iter()
+        .map(|(path, reply)| (*path, vec![reply.clone()]))
+        .collect()
+}
+
+/// The TLS configuration of the HTTPS server, with the crypto provider of dlr.
+fn tls_config() -> Arc<ServerConfig> {
+    let chain = CertificateDer::pem_file_iter(data("server.pem"))
+        .expect("read server.pem")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse server.pem");
+    let key = PrivateKeyDer::from_pem_file(data("server.key")).expect("read server.key");
+    let provider = Arc::new(rustls_rustcrypto::provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server certificate");
+    Arc::new(config)
+}
+
+fn serve_tls(
     stream: TcpStream,
+    config: Arc<ServerConfig>,
     routes: &Routes,
     recorded: &Mutex<Vec<Request>>,
     load: &Mutex<Load>,
 ) -> io::Result<()> {
-    let request = read_request(&stream)?;
+    let connection = ServerConnection::new(config).map_err(io::Error::other)?;
+    let mut tls = StreamOwned::new(connection, stream);
+    let result = serve(&mut tls, routes, recorded, load);
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    result
+}
+
+fn serve<S: Read + Write>(
+    stream: S,
+    routes: &Routes,
+    recorded: &Mutex<Vec<Request>>,
+    load: &Mutex<Load>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut request = read_request(&mut reader)?;
+    if request.method == "CONNECT" {
+        // As a proxy: open the tunnel, then serve the request sent through it.
+        recorded.lock().unwrap().push(request);
+        let out = reader.get_mut();
+        out.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
+        out.flush()?;
+        request = read_request(&mut reader)?;
+    }
+    let stream = reader.get_mut();
     let reply = next_reply(routes, &request.path);
     recorded.lock().unwrap().push(request.clone());
 
@@ -297,7 +394,12 @@ fn serve(
     result
 }
 
-fn send(stream: TcpStream, reply: &Reply, request: &Request, load: &Mutex<Load>) -> io::Result<()> {
+fn send(
+    out: &mut impl Write,
+    reply: &Reply,
+    request: &Request,
+    load: &Mutex<Load>,
+) -> io::Result<()> {
     let (status, extra, body) = respond(reply, request);
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in reply.headers.iter().chain(&extra) {
@@ -307,24 +409,23 @@ fn send(stream: TcpStream, reply: &Reply, request: &Request, load: &Mutex<Load>)
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     ));
-    let mut out = stream;
     out.write_all(head.as_bytes())?;
     let body = &body[..reply.cut_after.unwrap_or(body.len()).min(body.len())];
     match reply.stall {
         Some((bytes, pause)) => {
             let (first, rest) = body.split_at(bytes.min(body.len()));
-            write_body(&mut out, first, reply.throttle, load)?;
+            write_body(out, first, reply.throttle, load)?;
             out.flush()?;
             thread::sleep(pause);
-            write_body(&mut out, rest, reply.throttle, load)?;
+            write_body(out, rest, reply.throttle, load)?;
         }
-        None => write_body(&mut out, body, reply.throttle, load)?,
+        None => write_body(out, body, reply.throttle, load)?,
     }
     out.flush()
 }
 
 fn write_body(
-    out: &mut TcpStream,
+    out: &mut impl Write,
     body: &[u8],
     throttle: Option<(usize, Duration)>,
     load: &Mutex<Load>,
@@ -342,8 +443,7 @@ fn write_body(
     Ok(())
 }
 
-fn read_request(stream: &TcpStream) -> io::Result<Request> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
@@ -363,11 +463,48 @@ fn read_request(stream: &TcpStream) -> io::Result<Request> {
             headers.push((name.trim().to_owned(), value.trim().to_owned()));
         }
     }
-    Ok(Request {
+    let mut request = Request {
         method,
         path,
         headers,
-    })
+        body: Vec::new(),
+    };
+    let length = request.header("content-length").map(str::parse::<u64>);
+    let chunked = request
+        .header("transfer-encoding")
+        .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"));
+    if let Some(length) = length {
+        let length = length.map_err(io::Error::other)?;
+        reader.take(length).read_to_end(&mut request.body)?;
+    } else if chunked {
+        request.body = read_chunks(reader)?;
+    }
+    Ok(request)
+}
+
+/// A body sent in chunks, up to the empty line after the last one.
+fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let size = line.trim().split(';').next().unwrap_or_default();
+        let size = usize::from_str_radix(size, 16).map_err(io::Error::other)?;
+        if size == 0 {
+            // Trailers, if any, up to the empty line.
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut end = [0; 2];
+        reader.read_exact(&mut end)?;
+    }
 }
 
 fn next_reply(routes: &Routes, path: &str) -> Reply {
@@ -424,10 +561,19 @@ fn parse_range(value: &str) -> Option<(usize, Option<usize>)> {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         206 => "Partial Content",
+        301 => "Moved Permanently",
         302 => "Found",
+        307 => "Temporary Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
+        408 => "Request Timeout",
         416 => "Range Not Satisfiable",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Unknown",

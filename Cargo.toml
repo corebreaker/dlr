@@ -12,12 +12,18 @@ categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
 anyhow = "1.0"
+# Basic authentication. Already compiled for ureq.
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 # Ctrl+C; `termination` also handles SIGTERM and SIGHUP on Unix.
 ctrlc = { version = "3.5", features = ["termination"] }
+# The boundary of multipart bodies. Already compiled for rustls-rustcrypto.
+getrandom = "0.4"
 httpdate = "1.0"
 indicatif = "0.18"
 percent-encoding = "2.3"
+# Asks for a password on the terminal without showing it.
+rpassword = "7"
 # Only to read the TLS errors reported by ureq. Its default features would pull aws-lc-rs, in C.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # Pure Rust crypto provider for rustls. Pre-release: pinned exactly, upgraded on purpose.
@@ -29,6 +35,8 @@ sha2 = "0.11"
 ureq = { version = "~3.6", default-features = false, features = [
     "rustls-no-provider",
     "rustls-webpki-roots",
+    # SOCKS proxies, written in ureq itself: no further dependency.
+    "socks-proxy",
 ] }
 
 [dev-dependencies]

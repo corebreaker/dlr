@@ -31,6 +31,7 @@ use super::{BUFFER_SIZE, Failure, content_range};
 use crate::checksum::Sha256Digest;
 use crate::interrupt::{self, Interruptible, Registration};
 use crate::progress::{self, Display};
+use crate::request::Request;
 use crate::retry;
 
 /// Smallest remainder split for an idle connection: both halves keep at least 1 MiB, worth a new
@@ -49,6 +50,8 @@ const RECORD_INTERVAL: Duration = Duration::from_secs(2);
 /// How the connections work.
 pub struct Settings<'a> {
     pub agent: &'a Agent,
+    /// The headers of the command line, sent by each connection.
+    pub request: &'a Request,
     pub uri: &'a Uri,
     pub connections: u32,
     pub retries: u32,
@@ -270,7 +273,8 @@ impl Shared {
                 retries = 0;
             }
             match failure {
-                Failure::Transient { error, wait } if retries < settings.retries => {
+                // Segments are downloads: GET requests, which can always be sent again.
+                Failure::Transient { error, wait, .. } if retries < settings.retries => {
                     let delay = retry::delay(settings.retry_delay, retries, wait);
                     retries += 1;
                     let delay_text = progress::duration(delay);
@@ -318,12 +322,14 @@ impl Shared {
         let Some((start, end)) = self.bounds(index) else {
             return (0, Ok(()));
         };
-        let request = settings
-            .agent
-            .get(settings.uri.clone())
-            .header(RANGE, format!("bytes={start}-{}", end - 1))
-            .header(IF_RANGE, self.validator.value());
-        let mut response = match request.call() {
+        let extra = [
+            (RANGE, format!("bytes={start}-{}", end - 1)),
+            (IF_RANGE, self.validator.value().to_owned()),
+        ];
+        let sent = settings
+            .request
+            .send(settings.agent, settings.uri, &extra, settings.display);
+        let mut response = match sent {
             Ok(response) => response,
             Err(err) => return (0, Err(Failure::request(err))),
         };
@@ -346,7 +352,7 @@ impl Shared {
                     "the file may have changed on the server"
                 }
             }
-            status => return (0, Err(Failure::status(status, response.headers()))),
+            _ => return (0, Err(Failure::status(&mut response))),
         };
         self.stop(Stop::Restart(reason.to_owned()));
         (0, Ok(()))

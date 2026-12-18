@@ -38,6 +38,25 @@ pub fn is_transient_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
 
+/// Whether an error status tells that the server did not handle the request: it waited too long
+/// for it (408), refuses so many requests (429), or cannot serve any for now (503).
+pub fn is_unhandled_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 503)
+}
+
+/// Whether a request error happened before the server could receive the request.
+pub fn is_unsent(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        ureq::Error::Timeout(timeout) => matches!(
+            timeout,
+            ureq::Timeout::Resolve | ureq::Timeout::Connect | ureq::Timeout::SendRequest
+        ),
+        ureq::Error::Io(err) => err.kind() == ErrorKind::ConnectionRefused,
+        _ => false,
+    }
+}
+
 /// Whether a request error may go away by trying again: network failures and timeouts may; TLS
 /// errors, unknown hosts and invalid requests will not.
 pub fn is_transient(err: &ureq::Error) -> bool {
@@ -142,6 +161,22 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn some_failures_leave_the_request_unhandled() {
+        let unhandled: Vec<u16> = [400, 408, 429, 500, 502, 503, 504]
+            .into_iter()
+            .filter(|&code| is_unhandled_status(StatusCode::from_u16(code).unwrap()))
+            .collect();
+        assert_eq!(unhandled, [408, 429, 503]);
+        assert!(is_unsent(&ureq::Error::ConnectionFailed));
+        assert!(is_unsent(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        let refused = io::Error::from(ErrorKind::ConnectionRefused);
+        assert!(is_unsent(&ureq::Error::Io(refused)));
+        assert!(!is_unsent(&ureq::Error::Timeout(ureq::Timeout::PerRead)));
+        let reset = io::Error::from(ErrorKind::ConnectionReset);
+        assert!(!is_unsent(&ureq::Error::Io(reset)));
     }
 
     #[test]

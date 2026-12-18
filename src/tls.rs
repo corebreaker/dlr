@@ -3,23 +3,57 @@
 //!
 //! rustls runs with `rustls-rustcrypto`, a provider written entirely in Rust: the usual ones,
 //! `ring` and `aws-lc-rs`, compile C code. Root certificates are Mozilla's, embedded by
-//! `webpki-roots`.
+//! `webpki-roots`, unless `--cacert` gives others.
 
-use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
+use anyhow::{Context, Result, bail};
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError, Error as TlsError};
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
+
+/// The servers to trust.
+pub enum Trust {
+    /// Those certified by Mozilla's authorities.
+    Mozilla,
+    /// Those certified by these authorities only: `--cacert`.
+    Authorities(Vec<Certificate<'static>>),
+    /// Any server, its certificate unchecked: `--insecure`.
+    Anyone,
+}
+
+/// The certificates of a PEM file, for `--cacert`.
+pub fn authorities(path: &Path) -> Result<Vec<Certificate<'static>>> {
+    let pem = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut certificates = Vec::new();
+    for item in parse_pem(&pem) {
+        let item = item.with_context(|| format!("{} is not a valid PEM file", path.display()))?;
+        if let PemItem::Certificate(certificate) = item {
+            certificates.push(certificate);
+        }
+    }
+    if certificates.is_empty() {
+        bail!("{} holds no certificate in PEM format", path.display());
+    }
+    Ok(certificates)
+}
 
 /// TLS configuration of the HTTP agent.
-pub fn config() -> TlsConfig {
-    TlsConfig::builder()
+pub fn config(trust: Trust) -> TlsConfig {
+    let builder = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-        .build()
+        .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()));
+    match trust {
+        Trust::Mozilla => builder.root_certs(RootCerts::WebPki),
+        Trust::Authorities(certificates) => {
+            builder.root_certs(RootCerts::new_with_certs(&certificates))
+        }
+        Trust::Anyone => builder.disable_verification(true),
+    }
+    .build()
 }
 
 /// The rustls error behind a ureq error, if any.

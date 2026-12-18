@@ -27,3 +27,6 @@ A command-line downloader, simpler to use than curl, written in Rust.
 - Network tests (badssl.com, public sites) are ignored by default: `cargo test --test network -- --ignored`.
 - The Ctrl+C tests of `tests/parallel.rs` need a console: without one, they print `skipped: …` and pass.
   Check that they ran with `cargo test --test parallel ctrl_c -- --nocapture`.
+- The HTTPS tests use the certificates of `tests/data`, valid until 2126; their private key is public on purpose.
+  `sh generate.sh`, run in that directory, makes new ones with OpenSSL 3 or later:
+  a tool for this script only, never a dependency of the build.

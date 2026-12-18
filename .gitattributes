@@ -1,0 +1,3 @@
+# The test data keeps LF line endings in every checkout, Windows included: sh needs them to run
+# tests/data/generate.sh.
+tests/data/** text eol=lf
