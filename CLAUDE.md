@@ -1,22 +1,27 @@
 # dlr
 
-Téléchargeur en ligne de commande, plus simple à utiliser que curl, écrit en Rust.
+A command-line downloader, simpler to use than curl, written in Rust.
 
-## Contrainte absolue : 100 % Rust
+## Language
 
-- Aucune dépendance en C ni dans un autre langage : pas de curl (ni crate, ni sous-processus),
-  pas d'OpenSSL, pas de `ring`, pas d'`aws-lc-rs`. Le projet doit se compiler sans compilateur C.
-- TLS : rustls 0.23, fournisseur crypto `rustls-rustcrypto`, racines Mozilla de `webpki-roots`.
-  Tout ce qui dépend du choix crypto reste dans `src/tls.rs`.
-- Les features par défaut de rustls et d'ureq activent `aws-lc-rs`, donc du C.
-  Toute dépendance qui tire rustls, dev-dependencies comprises, se déclare avec `default-features = false` ;
-  pour ureq, utiliser la feature `rustls-no-provider`, jamais `rustls`.
-- ureq est épinglé en `~3.6`, car `rustls-no-provider` et `unversioned_rustls_crypto_provider` sont instables :
-  ils peuvent changer dans une version mineure. Monter de version exprès, en lisant le CHANGELOG.
-- `ring` figure dans `Cargo.lock` sans être compilé : `rustls-webpki` le cite par une feature faible (`ring?/alloc`).
-  Vérifier le graphe réellement compilé avec `cargo tree --target all -e normal,build,dev`, pas avec `Cargo.lock`.
-  Le test `tests/pure_rust.rs` fait cette vérification et doit rester vert.
+- Everything in the repository is in English: code, comments, documentation, CLI messages,
+  commit messages and branch names.
+
+## Absolute constraint: 100% Rust
+
+- No dependency in C or in any other language: no curl (neither a crate nor a subprocess),
+  no OpenSSL, no `ring`, no `aws-lc-rs`. The project must build without a C compiler.
+- TLS: rustls 0.23, crypto provider `rustls-rustcrypto`, Mozilla roots from `webpki-roots`.
+  Everything that depends on the crypto choice stays in `src/tls.rs`.
+- The default features of rustls and ureq enable `aws-lc-rs`, hence C.
+  Every dependency that pulls rustls, dev-dependencies included, is declared with `default-features = false`;
+  for ureq, use the `rustls-no-provider` feature, never `rustls`.
+- ureq is pinned to `~3.6`, because `rustls-no-provider` and `unversioned_rustls_crypto_provider` are unstable:
+  they may change in a minor version. Upgrade on purpose, after reading the CHANGELOG.
+- `ring` appears in `Cargo.lock` without being compiled: `rustls-webpki` names it in a weak feature (`ring?/alloc`).
+  Check the graph actually compiled with `cargo tree --target all -e normal,build,dev`, not with `Cargo.lock`.
+  The test in `tests/pure_rust.rs` runs this check and must stay green.
 
 ## Tests
 
-- Les tests réseau (badssl.com, sites publics) sont ignorés par défaut : `cargo test --test network -- --ignored`.
+- Network tests (badssl.com, public sites) are ignored by default: `cargo test --test network -- --ignored`.
